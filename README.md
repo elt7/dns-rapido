@@ -5,14 +5,27 @@ App Android que testa a latência real de resolução dos DNS públicos mais fam
 ## Recursos
 - **Seu DNS atual** (v2, corrigido na v2.1): mostra o DNS privado ativo e os servidores da rede, destacando na lista o servidor que você já está usando.
 - 14 servidores: Cloudflare, Google, Quad9, AdGuard, **GigaDNS 🇧🇷**, **UOL 🇧🇷**, OpenDNS, NextDNS, Control D, CleanBrowsing, Mullvad, Comodo, Yandex e Alibaba — com IPv4, IPv6, hostname DoT e DoH.
-- Teste de velocidade em dois modos: **UDP** (porta 53, pacote construído manualmente, 6 rodadas) e **DoH** (HTTPS, 4 rodadas), sempre com 1 aquecimento descartado, mediana/min/média e ranking ao vivo.
+- Teste de velocidade em dois modos: **UDP** (porta 53, pacote construído manualmente, 6 rodadas) e **DoH** (HTTPS, 4 rodadas), sempre com 1 aquecimento descartado, taxa de sucesso, mínimo, média, mediana, p95 e ranking por mediana.
 - **Histórico** dos últimos testes salvo só no aparelho, e botão para **compartilhar o resultado** em texto.
 - Botões para copiar hostname do DNS privado, IP e IPv6.
 - Atalho para as configurações de DNS privado (com fallbacks).
 - Só duas permissões **normais** (concedidas automaticamente, sem aviso nem pedido ao usuário): INTERNET (para os testes de latência) e ACCESS_NETWORK_STATE (v2.1 — para ler os servidores DNS da rede atual e mostrar em "Seu DNS atual"; sem ela o Android bloqueia essa leitura). Nenhuma permissão perigosa/sensível. Sem root, sem VPN.
 
-## Precisão (honesto)
-Mede latência de resolução DNS na sua rede naquele momento — não é velocidade de download. Resultados variam com Wi-Fi/dados móveis, horário e cache dos resolvedores. A mediana das rodadas reduz ruído, mas diferenças de poucos ms não são significativas. No modo DoH o tempo inclui a conexão HTTPS segura, então os números são maiores que no UDP — compare só dentro do mesmo modo.
+## Como interpretar os resultados
+Cada servidor tem medições independentes para UDP/53 e DoH (HTTPS). Ao alternar o modo, o app recupera a última execução daquele protocolo na sessão. Histórico e compartilhamento identificam o protocolo. O tempo do DoH inclui o trabalho da conexão HTTPS, que pode ser reutilizada. Compare servidores dentro do mesmo modo e na mesma rede.
+
+O app valida ID, flags, pergunta A/IN, contagens e limites da mensagem. Para contar como sucesso, a resposta precisa ter RCODE zero e um endereço IPv4 para o domínio consultado, direto ou via CNAME. As falhas aparecem por tipo nos cartões e no compartilhamento. Provedores sem DoH ficam fora das estatísticas desse modo.
+
+A taxa de sucesso divide as resoluções válidas pelas tentativas após o aquecimento. Só as válidas entram nas latências. Para uma quantidade par de amostras, a mediana é a média das duas centrais. O p95 usa a posição ⌈0,95 × n⌉ na lista ordenada, contando a partir de 1. Com quatro ou seis rodadas, isso equivale ao maior tempo válido. Confira também a taxa de sucesso antes de escolher o servidor.
+
+## Testes locais sem rede
+Com o JDK 17, execute na raiz do projeto
+
+```bash
+out=$(mktemp -d)
+javac --release 8 -encoding UTF-8 -d "$out" app/src/com/diego/dnsrapido/DnsMeasurement.java tests/TestDns.java
+java -cp "$out" com.diego.dnsrapido.TestDns
+```
 
 ## Como usar
 1. Toque em "Testar todos".
