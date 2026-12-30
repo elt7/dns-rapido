@@ -24,7 +24,6 @@ import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
 
-import java.io.ByteArrayOutputStream;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.DatagramPacket;
@@ -51,7 +50,9 @@ public class MainActivity extends Activity {
 
     static class Server {
         String name, ip, ipv6, dot, doh, note;
-        double median = -1, min = -1, avg = -1; int fails = 0, done = 0;
+        DnsMeasurement.Stats udp, https;
+        DnsMeasurement.Stats stats(boolean dohMode) { return dohMode ? https : udp; }
+        TextView details;
         TextView result, badge; ProgressBar bar; LinearLayout card;
         Server(String n, String ip, String ipv6, String dot, String doh, String note) {
             this.name = n; this.ip = ip; this.ipv6 = ipv6;
@@ -79,6 +80,7 @@ public class MainActivity extends Activity {
     LinearLayout list, historyBox; Button testBtn, modeBtn, shareBtn;
     TextView status, currentDns;
     boolean dohMode = false;
+    String udpDate, httpsDate;
     String lastShareText = null;
 
     int dp(int v) { return (int) (v * getResources().getDisplayMetrics().density); }
@@ -149,6 +151,7 @@ public class MainActivity extends Activity {
         modeBtn = btn("Modo: UDP (porta 53)", CARD, ACC);
         modeBtn.setOnClickListener(v -> {
             dohMode = !dohMode;
+            showResults(dohMode, false);
             modeBtn.setText(dohMode ? "Modo: DoH (HTTPS)" : "Modo: UDP (porta 53)");
         });
         shareBtn = btn("Compartilhar resultado", CARD, TXT);
@@ -262,6 +265,9 @@ public class MainActivity extends Activity {
         s.result = tv("não testado", 14, MUT, true);
         head.addView(s.result);
         card.addView(head);
+        s.details = tv("", 12, MUT, false);
+        s.details.setVisibility(View.GONE);
+        card.addView(s.details);
 
         s.badge = tv("✔ você está usando este", 12, OK, true);
         s.badge.setVisibility(View.GONE);
@@ -312,76 +318,66 @@ public class MainActivity extends Activity {
     }
 
     // ---- consultas DNS ----
-    byte[] buildQuery(String domain, int txid) throws Exception {
-        ByteArrayOutputStream out = new ByteArrayOutputStream();
-        out.write((txid >> 8) & 0xFF); out.write(txid & 0xFF);
-        out.write(0x01); out.write(0x00); // RD
-        out.write(0); out.write(1);       // QDCOUNT
-        out.write(0); out.write(0); out.write(0); out.write(0); out.write(0); out.write(0);
-        for (String part : domain.split("\\.")) {
-            out.write(part.length());
-            out.write(part.getBytes("UTF-8"));
-        }
-        out.write(0);
-        out.write(0); out.write(1); // A
-        out.write(0); out.write(1); // IN
-        return out.toByteArray();
-    }
-
-    double queryUdp(String ip, String domain, Random rnd) {
-        DatagramSocket sock = null;
-        try {
-            int txid = rnd.nextInt(65536);
-            byte[] q = buildQuery(domain, txid);
-            InetAddress addr = InetAddress.getByName(ip);
-            sock = new DatagramSocket();
+    DnsMeasurement queryUdp(String ip, String domain, Random rnd) {
+        try (DatagramSocket sock = new DatagramSocket()) {
+            int id = rnd.nextInt(65536);
+            byte[] query = DnsMeasurement.query(domain, id);
+            sock.connect(InetAddress.getByName(ip), 53);
             sock.setSoTimeout(2000);
-            long t0 = System.nanoTime();
-            sock.send(new DatagramPacket(q, q.length, addr, 53));
-            byte[] buf = new byte[512];
-            DatagramPacket resp = new DatagramPacket(buf, buf.length);
-            sock.receive(resp);
-            long t1 = System.nanoTime();
-            int rtx = ((buf[0] & 0xFF) << 8) | (buf[1] & 0xFF);
-            if (rtx != txid) return -1;
-            return (t1 - t0) / 1_000_000.0;
+            byte[] buf = new byte[65535];
+            DatagramPacket reply = new DatagramPacket(buf, buf.length);
+            long start = System.nanoTime();
+            sock.send(new DatagramPacket(query, query.length));
+            sock.receive(reply);
+            return DnsMeasurement.response(buf, reply.getLength(), domain, id, System.nanoTime() - start);
         } catch (Exception e) {
-            return -1;
-        } finally {
-            if (sock != null) sock.close();
+            return DnsMeasurement.exception(e);
         }
     }
 
-    double queryDoh(String dohUrl, String domain, Random rnd) {
+    DnsMeasurement queryDoh(String dohUrl, String domain, Random rnd) {
         HttpURLConnection conn = null;
         try {
-            int txid = rnd.nextInt(65536);
-            byte[] q = buildQuery(domain, txid);
+            int id = rnd.nextInt(65536);
+            byte[] query = DnsMeasurement.query(domain, id);
             conn = (HttpURLConnection) new URL(dohUrl).openConnection();
+            conn.setInstanceFollowRedirects(false);
+            conn.setUseCaches(false);
             conn.setRequestMethod("POST");
             conn.setConnectTimeout(4000);
             conn.setReadTimeout(4000);
             conn.setDoOutput(true);
             conn.setRequestProperty("Content-Type", "application/dns-message");
             conn.setRequestProperty("Accept", "application/dns-message");
-            long t0 = System.nanoTime();
-            OutputStream os = conn.getOutputStream();
-            os.write(q); os.close();
-            if (conn.getResponseCode() != 200) return -1;
-            InputStream is = conn.getInputStream();
-            byte[] buf = new byte[2048];
-            int n = 0, r;
-            while ((r = is.read(buf, n, buf.length - n)) > 0) n += r;
-            is.close();
-            long t1 = System.nanoTime();
-            if (n < 2) return -1;
-            int rtx = ((buf[0] & 0xFF) << 8) | (buf[1] & 0xFF);
-            if (rtx != txid) return -1;
-            return (t1 - t0) / 1_000_000.0;
+            long start = System.nanoTime();
+            try (OutputStream out = conn.getOutputStream()) { out.write(query); }
+            int statusCode = conn.getResponseCode();
+            if (statusCode != 200) return DnsMeasurement.failure("HTTP " + statusCode);
+            String type = conn.getContentType();
+            if (type == null || !"application/dns-message".equalsIgnoreCase(type.split(";", 2)[0].trim()))
+                return DnsMeasurement.failure(DnsMeasurement.INVALID);
+            try (InputStream input = conn.getInputStream()) {
+                return DnsMeasurement.readDoh(input, conn.getContentLengthLong(), domain, id, start);
+            }
         } catch (Exception e) {
-            return -1;
+            return DnsMeasurement.exception(e);
         } finally {
             if (conn != null) conn.disconnect();
+        }
+    }
+
+    static String protocol(boolean doh) { return doh ? "DoH (HTTPS)" : "DNS UDP/53"; }
+
+    void resetCards(boolean doh, boolean running) {
+        shareBtn.setEnabled(false);
+        lastShareText = null;
+        list.removeAllViews();
+        for (Server s : servers) {
+            list.addView(s.card);
+            s.result.setText(doh && "—".equals(s.doh) ? "sem DoH" : running ? "…" : "não testado");
+            s.result.setTextColor(MUT);
+            s.details.setVisibility(View.GONE);
+            s.bar.setProgress(0);
         }
     }
 
@@ -389,111 +385,112 @@ public class MainActivity extends Activity {
         final boolean doh = dohMode;
         final int rounds = doh ? 4 : 6;
         testBtn.setEnabled(false);
-        status.setText("Testando " + (doh ? "DoH" : "UDP") + "… (" + rounds + " rodadas por servidor)");
-        for (Server s : servers) {
-            s.median = s.min = s.avg = -1; s.fails = 0; s.done = 0;
-            s.result.setText("…"); s.result.setTextColor(MUT); s.bar.setProgress(0);
-        }
+        modeBtn.setEnabled(false);
+        resetCards(doh, true);
+        status.setText("Testando " + protocol(doh) + "… (" + rounds + " rodadas por servidor)");
         ExecutorService pool = Executors.newFixedThreadPool(4);
         AtomicInteger remaining = new AtomicInteger(servers.size());
         for (Server s : servers) {
             pool.execute(() -> {
-                Random rnd = new Random();
-                if (doh && "—".equals(s.doh)) {
-                    runOnUiThread(() -> {
-                        s.result.setText("sem DoH");
-                        s.result.setTextColor(MUT);
-                        if (remaining.decrementAndGet() == 0) finishTests(doh);
-                    });
-                    return;
-                }
-                if (doh) queryDoh(s.doh, DOMAINS[0], rnd); // aquecimento (TLS), descartado
-                else queryUdp(s.ip, DOMAINS[0], rnd);       // aquecimento, descartado
-                List<Double> times = new ArrayList<>();
-                for (int i = 0; i < rounds; i++) {
-                    double t = doh ? queryDoh(s.doh, DOMAINS[i % DOMAINS.length], rnd)
-                                   : queryUdp(s.ip, DOMAINS[i % DOMAINS.length], rnd);
-                    if (t >= 0) times.add(t); else s.fails++;
-                    s.done++;
-                    final int d = s.done;
-                    runOnUiThread(() -> s.result.setText(d + "/" + rounds + "…"));
-                }
-                if (!times.isEmpty()) {
-                    Collections.sort(times);
-                    s.min = times.get(0);
-                    double sum = 0; for (double t : times) sum += t;
-                    s.avg = sum / times.size();
-                    int n = times.size();
-                    s.median = n % 2 == 1 ? times.get(n / 2)
-                            : (times.get(n / 2 - 1) + times.get(n / 2)) / 2;
+                boolean supported = !doh || !"—".equals(s.doh);
+                DnsMeasurement.Stats stats = new DnsMeasurement.Stats();
+                if (supported) {
+                    Random rnd = new Random();
+                    // A primeira consulta apenas aquece a conexão.
+                    if (doh) queryDoh(s.doh, DOMAINS[0], rnd);
+                    else queryUdp(s.ip, DOMAINS[0], rnd);
+                    for (int i = 0; i < rounds; i++) {
+                        String domain = DOMAINS[i % DOMAINS.length];
+                        stats.add(doh ? queryDoh(s.doh, domain, rnd) : queryUdp(s.ip, domain, rnd));
+                        final int done = i + 1;
+                        runOnUiThread(() -> s.result.setText(done + "/" + rounds + "…"));
+                    }
                 }
                 runOnUiThread(() -> {
-                    if (s.median >= 0) {
-                        s.result.setText(String.format("%.0f ms", s.median));
-                        s.result.setTextColor(s.median < 50 ? OK : s.median < 120 ? WARN : 0xFFF87171);
-                        s.bar.setProgress((int) Math.min(300, s.median));
-                    } else {
-                        s.result.setText("sem resposta");
-                        s.result.setTextColor(0xFFF87171);
+                    if (doh) s.https = stats; else s.udp = stats;
+                    if (supported) display(s, doh, "");
+                    if (remaining.decrementAndGet() == 0) {
+                        showResults(doh, true);
+                        testBtn.setEnabled(true);
+                        modeBtn.setEnabled(true);
+                        refreshCurrentDns();
                     }
-                    if (remaining.decrementAndGet() == 0) finishTests(doh);
                 });
             });
         }
         pool.shutdown();
     }
 
-    void finishTests(boolean doh) {
+    String display(Server s, boolean doh, String rank) {
+        DnsMeasurement.Stats stats = s.stats(doh);
+        double median = stats.median();
+        String value = stats.hasData() ? String.format("%.0f ms", median) : "sem sucesso";
+        s.result.setText(rank + value);
+        s.result.setTextColor(median < 50 ? OK : median < 120 ? WARN : 0xFFF87171);
+        s.bar.setProgress(stats.hasData() ? (int) Math.min(300, median) : 0);
+        String details = stats.details();
+        s.details.setText(protocol(doh) + " · " + details);
+        s.details.setVisibility(View.VISIBLE);
+        return rank + s.name + (stats.hasData() ? " · mediana " + value : "") + " · " + details;
+    }
+
+    void showResults(boolean doh, boolean save) {
+        String date = doh ? httpsDate : udpDate;
+        if (save) {
+            date = new SimpleDateFormat("dd/MM/yyyy HH:mm", Locale.getDefault()).format(new Date());
+            if (doh) httpsDate = date; else udpDate = date;
+        }
+        if (date == null) {
+            resetCards(doh, false);
+            status.setText(protocol(doh) + " · ainda não testado");
+            return;
+        }
         List<Server> sorted = new ArrayList<>(servers);
-        Collections.sort(sorted, (a, b) -> {
-            double x = a.median < 0 ? 1e9 : a.median, y = b.median < 0 ? 1e9 : b.median;
-            return Double.compare(x, y);
-        });
+        // Double.compare põe NaN (nenhum sucesso) depois de qualquer mediana válida.
+        Collections.sort(sorted, (a, b) -> Double.compare(a.stats(doh).median(), b.stats(doh).median()));
         list.removeAllViews();
         int rank = 1;
-        StringBuilder share = new StringBuilder();
-        String date = new SimpleDateFormat("dd/MM/yyyy HH:mm", Locale.getDefault()).format(new Date());
-        share.append("🌐 DNS Rápido — teste ").append(doh ? "DoH" : "UDP")
-             .append(" em ").append(date).append("\n");
+        StringBuilder share = new StringBuilder("🌐 DNS Rápido — " + protocol(doh) + " em " + date);
         for (Server s : sorted) {
             list.addView(s.card);
-            if (s.median >= 0) {
-                String line = rank + "º " + s.name + " · " + String.format("%.0f ms", s.median);
-                s.result.setText(line.replace(s.name + " · ", "")
-                        + "  (min " + String.format("%.0f", s.min)
-                        + " · média " + String.format("%.0f", s.avg) + ")"
-                        + (s.fails > 0 ? " · " + s.fails + " falha(s)" : ""));
-                share.append(line).append("\n");
-                rank++;
+            if (s.stats(doh).attempts == 0) {
+                s.result.setText("sem DoH");
+                s.result.setTextColor(MUT);
+                s.details.setVisibility(View.GONE);
+                s.bar.setProgress(0);
+                continue;
             }
+            String prefix = s.stats(doh).hasData() ? (rank++) + "º " : "";
+            share.append("\n").append(display(s, doh, prefix));
         }
         Server best = sorted.get(0);
-        if (best.median >= 0) {
-            status.setText("🏆 Mais rápido na sua rede: " + best.name
-                    + " (" + String.format("%.0f ms", best.median) + ")");
-            lastShareText = share.toString().trim();
-            shareBtn.setEnabled(true);
+        String summary = best.stats(doh).hasData()
+                ? "🏆 Menor mediana: " + best.name + String.format(" (%.0f ms)", best.stats(doh).median())
+                : "Nenhuma resolução bem-sucedida.";
+        status.setText(protocol(doh) + " · " + summary);
+        lastShareText = share.toString();
+        shareBtn.setEnabled(true);
+        if (save) {
             saveHistory(doh, sorted);
             renderHistory();
-        } else {
-            status.setText("Nenhum servidor respondeu — verifique a conexão.");
         }
-        testBtn.setEnabled(true);
-        refreshCurrentDns();
     }
 
     // ---- histórico (local) ----
     void saveHistory(boolean doh, List<Server> sorted) {
         String date = new SimpleDateFormat("dd/MM HH:mm", Locale.getDefault()).format(new Date());
         StringBuilder entry = new StringBuilder();
-        entry.append(date).append(" · ").append(doh ? "DoH" : "UDP").append(" · ");
+        entry.append(date).append(" · ").append(protocol(doh)).append(" · ");
         int shown = 0;
         for (Server s : sorted) {
-            if (s.median < 0 || shown >= 3) continue;
+            DnsMeasurement.Stats stats = s.stats(doh);
+            if (!stats.hasData() || shown >= 3) continue;
             if (shown > 0) entry.append(", ");
-            entry.append(s.name).append(" ").append(String.format("%.0fms", s.median));
+            entry.append(s.name).append(" ").append(String.format("mediana %.0f ms · p95 %.0f ms · sucesso %.0f%%",
+                    stats.median(), stats.p95(), stats.success()));
             shown++;
         }
+        if (shown == 0) entry.append("nenhuma resolução bem-sucedida");
         SharedPreferences prefs = getSharedPreferences("dnsrapido", MODE_PRIVATE);
         String old = prefs.getString("history", "");
         String[] lines = old.isEmpty() ? new String[0] : old.split("\n");

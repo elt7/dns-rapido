@@ -33,7 +33,7 @@ rm -rf "$OUT" && mkdir -p "$OUT/classes" "$OUT/dex" "$OUT/res"
 
 "$JAVA_HOME/bin/javac" -encoding UTF-8 -source 8 -target 8 -Xlint:-options \
   -cp "$AJAR" -d "$OUT/classes" \
-  app/src/com/diego/dnsrapido/MainActivity.java
+  app/src/com/diego/dnsrapido/*.java
 
 "$BT/d8" --lib "$AJAR" --min-api 26 --output "$OUT/dex" \
   $(find "$OUT/classes" -name '*.class')
